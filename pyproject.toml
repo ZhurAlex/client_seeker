@@ -1,0 +1,11 @@
+[project]
+name = "client-seeker"
+version = "0.1.0"
+description = "AI-powered client finder for freelance Python/Rails developers"
+requires-python = ">=3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

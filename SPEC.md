@@ -29,7 +29,7 @@ Repository description:
 - fact extraction and posting classification via LLM (structured output);
 - deterministic scoring against a profile from config;
 - proposal drafts for the top N;
-- export of a sorted table to CSV (Google Sheets is a stretch goal);
+- results saved as JSON and shown on a read-only FastAPI page, sorted by score (CSV / Google Sheets is a stretch goal);
 - tests for pure logic.
 
 **Deliberately out of scope:**
@@ -49,6 +49,9 @@ free API tiers where possible.
 |---|---|---|---|
 | DOU | `https://jobs.dou.ua/vacancies/feeds/?category=Python` | 25 latest postings per category, full description (HTML), title "Role в Company, City, format" | only the latest 25, no history |
 | Djinni | `https://djinni.co/jobs/rss/?primary_keyword=Python` | ~75 postings per keyword, full description (HTML) | company is not in the title, sometimes not in the text either |
+
+Checked 2026-12-08: both are case-insensitive. Ruby: DOU 4 postings, Djinni 0 (keyword
+valid, just empty). Djinni ignores an unknown keyword and returns all categories.
 
 Both feeds checked on 2026-12-07: HTTP 200, `application/rss+xml`, not disallowed by
 robots.txt. Categories/keywords (Python, Ruby, …) are set in config.
@@ -81,8 +84,8 @@ Two parts:
   the user if needed (human-in-the-loop for the profile too):
   `primary_languages` (what the user actually works in, used as the gate),
   `frameworks`, `other_skills`, `seniority`, `years_experience`, `summary`.
-- `preferences.yaml` — filled in manually, because a resume usually has none of this:
-  allowed work formats, minimum rate (monthly and hourly), stop words / excluded
+- `preferences.toml` — filled in manually, because a resume usually has none of this:
+  top N for drafts, minimum rate (monthly and hourly), stop words / excluded
   industries (empty for the author, but the mechanism stays for other users),
   scoring weights.
 
@@ -102,35 +105,45 @@ What the LLM extracts from a posting:
 | `stack` | list[str] | frameworks and tools, for the score |
 | `seniority` | junior / middle / senior \| None | |
 | `work_format` | remote / hybrid / onsite \| None | gate + score |
-| `schedule` | flexible / fixed / unknown | score |
-| `employment` | full-time / part-time / project | shown in the table, not scored |
+| `schedule` | flexible / fixed \| None | score |
+| `employment` | full-time / part-time / project \| None | shown in the table, not scored |
 | `rate_min`, `rate_max` | int \| None | compared with the minimum rate |
 | `rate_period` | hour / month / project \| None | a project price cannot be compared → treated as unknown |
 | `currency` | str \| None | |
 | `summary` | str | one line: "what needs to be done" |
-| `language` | ISO 639-1 | draft language = posting language |
+| `posting_language` | ISO 639-1 | draft language = posting language |
 
 Link, source and publication date are filled in by code, not by the LLM.
+
+Unknown is always `None` (no separate "unknown" enum value). Field descriptions in
+`models.py` are part of the prompt: they are sent to the LLM as the JSON schema.
 
 ## 6. Scoring (draft)
 
 The score is computed by code, not by the LLM: deterministic, explainable, testable.
-Weights live in `preferences.yaml`.
+Weights live in `preferences.toml`.
 
 **Gates (pass/fail, before scoring):**
 - stop words → excluded;
 - `work_format` = onsite → excluded (remote work is a requirement; unknown and hybrid pass);
-- `primary_language` not in the profile's `primary_languages` → excluded.
+- `primary_language` not in the profile's `primary_languages` → excluded;
+  `None` passes (unknown = neutral: mixed stacks like Python + TypeScript have no
+  single main language).
   A wrong language is not "a lower score": a Java posting is not considered at all.
+- `seniority` more than one step above the profile's level → excluded (a junior profile
+  does not see senior roles; a middle profile sees senior); unknown passes.
   The RSS category alone is not enough (the Djinni Python feed contains a Jira role).
 
 **Score (only for postings that passed the gates; total 100):**
-- type: project 30, contract 25, staff 10, agency 0;
+- type: project 25, contract 20, staff 5, agency 0;
 - format: remote 20, hybrid 5;
-- flexible schedule: 15;
-- framework match with the profile: 0–20;
-- rate at or above the minimum: 10;
-- seniority fits the profile: 5.
+- flexible schedule: 10;
+- framework match with the profile: 0–20 (full if at least one profile framework is in
+  the stack, compared by whole words; empty stack = unknown);
+- rate at or above the minimum: 5 (upper bound vs `min_rate`; only USD per hour or
+  per month is comparable, anything else = unknown);
+- seniority: own level 20, one step up 8, not stated 0 (an exception to "unknown =
+  neutral": such postings usually ask for senior-level skills).
 
 **Unknown = neutral:** a stated and matching value gets full points, an unknown value
 gets half, a stated and non-matching value gets zero. Rate and schedule are usually not
@@ -158,54 +171,71 @@ The export shows the score breakdown per item.
 | Onsite as a gate | remote work is a requirement, onsite postings are noise; hybrid stays with a low score |
 | Unknown values score half | most postings omit rate and schedule; zero would punish missing data |
 | Part-time is neither rewarded nor penalized | acceptable to the author, so it is only shown |
-| CSV first, Google Sheets only if time allows | CSV needs no setup; Sheets needs a Google service account the author has not set up before (~20–40 min) |
+| HTML report instead of CSV; CSV / Google Sheets only if time allows | a person reads long drafts badly in table cells; one self-contained HTML file (f-string + `html.escape`, no template engine) shows cards by score, the breakdown, a collapsible draft with a Copy button and the excluded postings with reasons; it also demos well. Sheets needs a Google service account (~20–40 min) |
+| `main.py` saves `output/<profile>.json`; a read-only FastAPI page renders it | the page shows data, not a pre-built file, so it can be restyled (or get a per-lead status later) without another LLM run; no "Run" button: a run takes minutes and would need background jobs |
 | Dedup by posting link only; no cross-source merge in v1 | the link is needed for the cache anyway; Djinni often omits the company and names differ across sites, so merging is unreliable — listed under next steps |
 | MVP first, extensions later | n8n and Google Sheets are decided only after the MVP works; the README gets a short "How to plug into n8n" section |
-| Gemini → OpenAI, no Mistral | Mistral did not work in EduCore and adds nothing essential; OpenAI is added only if its key is set |
+| `.env` is loaded once in `main.py` (via `client_seeker.settings`) | the entry point configures the environment; modules do not import settings just to load keys; tests load `.env.test` in `conftest.py` |
+| `LLMClient` class instead of a function; scoring stays as functions | models are built once; the client is passed into profile/extract/drafts, so tests use a fake client instead of `@patch`; classes only where there is state or interchangeable implementations |
+| One `RssSource` class, two instances | both feeds are plain RSS 2.0 and differ only in URL; the LLM reads the company from the title, so no per-site parsing |
+| Feed keywords come from `profile.primary_languages` | one field drives both feed selection and the language gate; another resume switches feeds automatically |
+| Drop Djinni items whose `<category>` differs from the keyword | Djinni silently returns all categories for an unknown keyword (checked 2026-12-08); DOU returns an empty feed instead |
+| Optional LangSmith tracing via env vars only | LangChain traces automatically when `LANGSMITH_TRACING=true`; shows which provider answered, latency and retries; no code change |
+| Postings extracted in batches of 10, mapped back by index | the free tier limits requests per minute: one request per posting took ~100 s each, a batch of 6 took ~30 s; only sent indexes are accepted, missing ones are retried next run; small batches limit the loss on failure and fact mixing (same approach as EduCore) |
+| Language gate passes `primary_language = None` | mixed-stack postings (Codebridge: Python + TypeScript) are valid leads; the score still ranks them, and excluding unknowns would contradict "unknown = neutral" |
+| Preferences in TOML (`data/preferences.toml`), validated by Pydantic | `tomllib` is in the standard library (no `pyyaml` dependency), same format as `pyproject.toml`; validation turns a typo in a weight into a clear error |
+| Framework match: one common framework = full points, names compared by whole words | a share of matches punishes long stacks full of tools (Docker, AWS); plain substring matching gave false hits ("SQL" in "SQLAlchemy") |
+| Seniority fits = the profile's level or one step above | the level is set per resume by the user (strong junior in Python, middle in Ruby); applying one level up is normal, and 5 points only nudge the order, never exclude |
+| Seniority is also a gate: more than one step above the profile → excluded | as a 5-point criterion it barely mattered: a "Senior & Team Lead" mentorship ranked first (90) for a junior profile; a role the user cannot get is not "a lower score", same as a wrong language |
+| Seniority weighs 20 (own level 20, one up 8, unknown 0); type, schedule and rate give up 15 points | own-level postings should come first, but softly: a great middle contract may still beat a weak junior staff role; an unstated level usually hides senior requirements; the best posting still scores 100 and rate stays below format and schedule |
+| Drafts: top N only, in the posting's language, batches of 5, not cached | the user sends by hand anyway; the posting language is already extracted; drafts are longer than facts, so smaller batches; they depend on the profile and the top, so caching gains little |
+| Draft language is detected by code from the description (Cyrillic share > 50% → uk, else en), not by the LLM | DOU appends a Ukrainian tail to every RSS title ("в Rangein, $1000–3000, віддалено"), so the LLM answered Ukrainian to English postings; a letter count is deterministic, testable and needs no re-extraction |
+| Gemini → OpenAI, no Mistral | Mistral did not work in EduCore and adds nothing essential; both keys are required: the chain is always Gemini → OpenAI, no branching |
 
 The LLM wrapper is based on the author's EduCore-Analytics (`app/providers.py`).
 
 ## 8. Code structure
 
 ```
-main.py            # entry point: uv run main.py --profile python
+main.py            # entry point: uv run main.py --profile python → output/python.json
 client_seeker/
   models.py        # Pydantic: Profile, Posting (from RSS), PostingFacts (from LLM), Lead (scored)
-  config.py        # reads preferences.yaml
-  sources/
-    rss.py         # shared: fetch a feed, HTML → text
-    dou.py         # DOU adapter: title "Role в Company, ..."
-    djinni.py      # Djinni adapter
+  settings.py      # env vars from .env (keys), fails fast if a required one is missing
+  config.py        # reads preferences.toml
+  sources.py       # RssSource: fetch (httpx) + parse_feed (pure); DOU and Djinni are two instances
   llm.py           # Gemini → OpenAI chain (based on EduCore's providers.py)
   profile.py       # resume PDF → profile.json, re-extracted only when the hash changes
   extract.py       # posting → PostingFacts, cached by link
   scoring.py       # gates + score, pure functions, no I/O
   drafts.py        # proposal drafts for the top N
-  export.py        # CSV
+  export.py        # RunResult JSON save/load + HTML rendering (pure f-string)
+  web.py           # FastAPI page: uv run uvicorn client_seeker.web:app, GET /?profile=python
 tests/             # scoring, gates, RSS parsing on a saved fixture, cache
-data/              # resumes and cache (gitignored), preferences.yaml
+data/              # resumes/<name>.pdf, profiles/<name>.json, cache/ (all gitignored); preferences.toml
 ```
 
 - Flat package: the pure logic / I/O boundary is kept by module, not by folders.
 - Synchronous LLM calls: 50–100 postings per run with a cache; simpler code.
-- Dependencies: httpx, beautifulsoup4, langchain + Gemini and OpenAI providers, pyyaml,
-  python-dotenv. RSS is parsed with the standard `xml.etree`.
+- Dependencies: httpx, beautifulsoup4, langchain + Gemini and OpenAI providers,
+  python-dotenv, fastapi + uvicorn; preferences are read with the standard `tomllib`. RSS is parsed with the standard `xml.etree`.
 
 **Implementation order:**
 - Evening 1 (data): models, sources + fixtures, `llm.py`, profile extraction, posting
   extraction with cache. Result: JSON with facts, classification quality checked by eye.
-- Evening 2 (logic and output): scoring with tests, drafts, CSV, `main.py`, README.
+- Evening 2 (logic and output): scoring with tests, drafts, HTML report, `main.py`, README.
 
 ## 9. Open questions
 
 - [x] Profile: from the resume (PDF) + manual preferences.
 - [x] Preferences content: remote only (onsite is a gate), flexible schedule, part-time OK,
   minimum rate with low weight, no excluded industries.
-- [x] LLM wrapper: LangChain, Gemini → OpenAI (optional), no Mistral.
+- [x] LLM wrapper: LangChain, Gemini → OpenAI (both keys required), no Mistral.
 - [x] Resume formats: PDF only (DOCX dropped: not accepted everywhere, and LLMs do not take it as a file).
-- [ ] Available LLM keys.
-- [x] Export: CSV; Google Sheets (with a `status` column) as a stretch goal.
+- [x] LLM keys: Gemini (primary) and OpenAI (fallback), both in `.env`.
+- [x] Export: JSON per run + read-only FastAPI page; CSV / Google Sheets (with a `status` column) as a stretch goal.
 - [x] Deduplication: by link only; cross-source merge by company goes to README "Next steps".
 - [x] n8n: postponed until after the MVP (with Google Sheets).
-- [ ] Loom video structure (after the MVP).
+- [x] Loom video: 4 minutes: problem → live demo of the page → how it works → decisions → next steps.
+- [x] Tests: skipped; code was not a required deliverable, the video is. Pure modules
+  (`scoring`, `parse_feed`, `posting_language`) are ready for tests as a next step.
 - [x] Code structure and implementation order (section 8).

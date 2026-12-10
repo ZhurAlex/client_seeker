@@ -3,7 +3,17 @@ name = "client-seeker"
 version = "0.1.0"
 description = "AI-powered client finder for freelance Python/Rails developers"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.166.0",
+    "httpx>=0.29.0",
+    "langchain>=1.5.2",
+    "langchain-google-genai>=4.6.0",
+    "langchain-openai>=1.8.8",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "uvicorn>=0.56.0",
+]
 
 [dependency-groups]
 dev = [

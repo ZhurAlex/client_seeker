@@ -1,0 +1,17 @@
+# Manual preferences: everything a resume does not say. See SPEC.md section 6.
+
+top_n = 10          # proposal drafts only for the best N leads
+stop_words = []     # case-insensitive, e.g. ["gambling", "casino"]
+
+[min_rate]          # USD; remove a line to have no minimum
+hour = 10
+month = 1000
+
+[weights]           # the best possible posting scores 100
+type = { project = 25, contract = 20, staff = 5, agency = 0 }
+work_format = { remote = 20, hybrid = 5 }
+flexible_schedule = 10
+frameworks = 20
+rate = 5
+# Not stated gets the least: such postings usually ask for senior-level skills.
+seniority = { match = 20, one_up = 8, unknown = 0 }
